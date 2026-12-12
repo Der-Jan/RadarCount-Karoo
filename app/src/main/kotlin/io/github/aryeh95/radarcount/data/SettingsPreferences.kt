@@ -4,6 +4,7 @@ import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import io.github.aryeh95.radarcount.engine.RearVueLightMode
 
 /**
  * How [Settings] map to DataStore preferences: every key, its default when
@@ -11,6 +12,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
  */
 internal object SettingsPreferences {
 
+    private val KEY_REAR_VUE_ADDRESS = stringPreferencesKey("rear_vue_address")
+    private val KEY_SHOW_VEHICLE_SIZES = booleanPreferencesKey("show_vehicle_sizes")
     private val KEY_UNITS = stringPreferencesKey("units")
     private val KEY_THEME = stringPreferencesKey("theme")
     private val KEY_SENSITIVITY = stringPreferencesKey("sensitivity")
@@ -42,6 +45,16 @@ internal object SettingsPreferences {
     private const val COMBO_TYPE_ID = "radar-combo"
 
     private fun fieldSizeKey(typeId: String) = stringPreferencesKey(FIELD_SIZE_PREFIX + typeId)
+    private fun lightModeKey(address: String) = stringPreferencesKey("rear_vue_light_mode_${address.uppercase()}")
+
+    fun readRearVueLightMode(p: Preferences, address: String): RearVueLightMode? {
+        val name = p[lightModeKey(address)]
+        return RearVueLightMode.entries.firstOrNull { it.name == name }
+    }
+
+    fun writeRearVueLightMode(p: MutablePreferences, address: String, mode: RearVueLightMode) {
+        p[lightModeKey(address)] = mode.name
+    }
 
     fun read(p: Preferences): Settings = Settings(
         units = p[KEY_UNITS].enumOr(UnitsSetting.AUTO),
@@ -65,7 +78,9 @@ internal object SettingsPreferences {
         developerMode = p[KEY_DEVELOPER_MODE] ?: false,
         traceTracks = p[KEY_TRACE_TRACKS] ?: false,
         debugFieldBounds = p[KEY_DEBUG_FIELD_BOUNDS] ?: false,
-        fieldSizes = readFieldSizes(p)
+        fieldSizes = readFieldSizes(p),
+        rearVueAddress = p[KEY_REAR_VUE_ADDRESS],
+        showVehicleSizes = p[KEY_SHOW_VEHICLE_SIZES] ?: false
     )
 
     private fun readFieldSizes(p: Preferences): Map<String, String> {
@@ -82,6 +97,8 @@ internal object SettingsPreferences {
      * older snapshot never puts back a size a field has since reported.
      */
     fun write(p: MutablePreferences, settings: Settings) {
+        settings.rearVueAddress?.let { p[KEY_REAR_VUE_ADDRESS] = it } ?: p.remove(KEY_REAR_VUE_ADDRESS)
+        p[KEY_SHOW_VEHICLE_SIZES] = settings.showVehicleSizes
         p[KEY_UNITS] = settings.units.name
         p[KEY_THEME] = settings.theme.name
         p[KEY_SENSITIVITY] = settings.sensitivity.name

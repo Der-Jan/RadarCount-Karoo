@@ -1,10 +1,19 @@
 package io.github.aryeh95.radarcount.engine
 
+import android.content.Context
 import android.util.Log
+import io.github.aryeh95.radarcount.data.SettingsRepository
 import io.hammerhead.karooext.KarooSystemService
 import io.hammerhead.karooext.models.DataType
 import io.hammerhead.karooext.models.OnStreamState
 import io.hammerhead.karooext.models.StreamState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,7 +28,20 @@ import java.util.concurrent.atomic.AtomicInteger
  * lock, so two packets delivered back to back can never be applied out
  * of order or half-applied.
  */
-class RadarFeed(private val karoo: KarooSystemService) {
+class RadarFeed(
+    private val karoo: KarooSystemService,
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val settings: SettingsRepository
+) {
+    data class Speed(val closingMps: Double?, val absoluteMps: Double? = null)
+
+    // Include a sequence so repeated clear frames still reach the Karoo sensor.
+    internal data class RearVueFrame(val address: String, val packet: RadarPacket, val sequence: Long)
+
+    private val _rearVueFrame = MutableStateFlow<RearVueFrame?>(null)
+    internal val rearVueFrame: StateFlow<RearVueFrame?> = _rearVueFrame.asStateFlow()
+    private var rearVueSequence = 0L
 
     private companion object {
         const val TAG = "RadarFeed"
@@ -39,13 +61,27 @@ class RadarFeed(private val karoo: KarooSystemService) {
     private val lock = Any()
     /** The RADAR stream's consumer id while it is open. Read and written under [lock]. */
     private var streamId: String? = null
-    /** Set by the first packet and never cleared, so a later dropout reads as Lost rather than Off. */
+    private var bleJob: Job? = null
+    private var active = false
+    private var sourceGeneration = 0
+    private var rearVueAddress: String? = null
+    private var lastRadarRiderSpeed: Pair<Double, Long>? = null
+    /** Remembers whether the current source has been live so a later dropout reads as Lost. */
     private var heardRadar = false
     /** False while the ride is paused: passes are still tracked but not counted, since the FIT file cannot carry them. */
     @Volatile private var countingEnabled = true
 
     private val _status = MutableStateFlow<RadarStatus>(RadarStatus.Off)
     val status: StateFlow<RadarStatus> = _status.asStateFlow()
+
+    private val _rearVueLinkDetail = MutableStateFlow<String?>(null)
+    val rearVueLinkDetail: StateFlow<String?> = _rearVueLinkDetail.asStateFlow()
+
+    private val _rearVueLightControl = MutableStateFlow<RearVueLightControl?>(null)
+    internal val rearVueLightControl = _rearVueLightControl.asStateFlow()
+
+    private val _rearVueBatteryPercent = MutableStateFlow<Int?>(null)
+    internal val rearVueBatteryPercent = _rearVueBatteryPercent.asStateFlow()
 
     /**
      * The last packet while the radar is up, for the FIT file; null after
@@ -66,13 +102,14 @@ class RadarFeed(private val karoo: KarooSystemService) {
     private val _passCount = MutableStateFlow(0)
     val passCount: StateFlow<Int> = _passCount.asStateFlow()
 
-    /**
-     * How fast the nearest target is closing in m/s, from its range history
-     * (the Karoo does not report target speed). Null while no target has
-     * been tracked long enough to tell.
-     */
-    private val _closingSpeedMps = MutableStateFlow<Double?>(null)
-    val closingSpeedMps: StateFlow<Double?> = _closingSpeedMps.asStateFlow()
+    private val _speed = MutableStateFlow(Speed(null))
+    val speed: StateFlow<Speed> = _speed.asStateFlow()
+
+    private val _sizeCounts = MutableStateFlow<Map<VehicleSize, Int>>(emptyMap())
+    val sizeCounts: StateFlow<Map<VehicleSize, Int>> = _sizeCounts.asStateFlow()
+
+    private val _nearestSize = MutableStateFlow<VehicleSize?>(null)
+    val nearestSize: StateFlow<VehicleSize?> = _nearestSize.asStateFlow()
 
     /**
      * The last pass and its speed (see [TargetTracker.lastPass]), or null.
@@ -106,21 +143,108 @@ class RadarFeed(private val karoo: KarooSystemService) {
         targetTracker.trace = sink
     }
 
-    /** Open the RADAR stream. Paired with [stop] by the extension's sensor demand count. */
-    fun start() {
-        Log.i(TAG, "Opening the RADAR stream")
-        val id = karoo.addConsumer(OnStreamState.StartStreaming(DataType.Type.RADAR)) { event: OnStreamState ->
-            synchronized(lock) { onStreamState(event.state) }
+    /** Select one source so the same vehicles cannot be counted by both feeds. */
+    fun selectRearVue(address: String?) = synchronized(lock) {
+        if (rearVueAddress == address) return@synchronized
+        rearVueAddress = address
+        heardRadar = false
+        if (active) {
+            closeSource()
+            openSource()
         }
-        synchronized(lock) { streamId = id }
     }
 
-    /** Close the RADAR stream and forget every target; the pass count stays. */
-    fun stop() {
-        Log.i(TAG, "Closing the RADAR stream")
-        val id = synchronized(lock) { streamId.also { streamId = null } }
-        if (id != null) karoo.removeConsumer(id)
-        synchronized(lock) { forgetTargets(RadarStatus.Off, fault = false) }
+    fun start() = synchronized(lock) {
+        if (active) return@synchronized
+        active = true
+        openSource()
+    }
+
+    fun stop() = synchronized(lock) {
+        if (!active) return@synchronized
+        active = false
+        closeSource()
+    }
+
+    private fun openSource() {
+        val generation = sourceGeneration
+        val address = rearVueAddress
+        if (address == null) {
+            streamId = karoo.addConsumer(OnStreamState.StartStreaming(DataType.Type.RADAR)) { event: OnStreamState ->
+                synchronized(lock) {
+                    if (sourceGeneration == generation) onStreamState(event.state)
+                }
+            }
+            return
+        }
+
+        _status.value = RadarStatus.Searching
+        bleJob = scope.launch(Dispatchers.IO) {
+            var lastFailure: String? = null
+            while (isActive) {
+                var stage = "Bluetooth connection"
+                try {
+                    RearVueBluetooth.stream(
+                        context = context,
+                        address = address,
+                        readLightMode = { settings.rearVueLightMode(address) },
+                        saveLightMode = { settings.saveRearVueLightMode(address, it) },
+                        onStage = { nextStage ->
+                            stage = nextStage
+                            synchronized(lock) {
+                                if (sourceGeneration == generation && lastFailure == null) {
+                                    _rearVueLinkDetail.value = nextStage
+                                }
+                            }
+                        },
+                        onBatteryPercent = { percent ->
+                            synchronized(lock) {
+                                if (sourceGeneration == generation) _rearVueBatteryPercent.value = percent
+                            }
+                        },
+                        onLightControl = { control ->
+                            synchronized(lock) {
+                                if (sourceGeneration == generation) _rearVueLightControl.value = control
+                            }
+                        }
+                    ) { measurement ->
+                        synchronized(lock) {
+                            if (sourceGeneration == generation) {
+                                if (measurement is RearVuePacket.Targets) {
+                                    lastFailure = null
+                                    _rearVueLinkDetail.value = null
+                                }
+                                onRearVuePacket(address, measurement)
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "RearVue connection ended during $stage", e)
+                    lastFailure = "$stage: ${e.message ?: e.javaClass.simpleName}"
+                    synchronized(lock) {
+                        if (sourceGeneration == generation) {
+                            val status = if (heardRadar) RadarStatus.Lost else RadarStatus.Searching
+                            forgetTargets(status, fault = packet != null)
+                            _rearVueLinkDetail.value = lastFailure
+                        }
+                    }
+                }
+                delay(3_000)
+            }
+        }
+    }
+
+    private fun closeSource() {
+        sourceGeneration++
+        streamId?.let { karoo.removeConsumer(it) }
+        streamId = null
+        bleJob?.cancel()
+        bleJob = null
+        _rearVueLinkDetail.value = null
+        _rearVueLightControl.value = null
+        forgetTargets(RadarStatus.Off, fault = false)
     }
 
     private fun onStreamState(state: StreamState) {
@@ -147,11 +271,38 @@ class RadarFeed(private val karoo: KarooSystemService) {
         }
         val next = parser.parse(values)
         val passed = targetTracker.update(next.rangesM, Clock.nowMs(), next.level, riderMps = riderSpeedMps)
+        publish(next, passed)
+    }
+
+    private fun onRearVuePacket(address: String, measurement: RearVuePacket) {
+        val now = Clock.nowMs()
+        if (measurement is RearVuePacket.RiderSpeed) {
+            lastRadarRiderSpeed = measurement.mps to now
+            return
+        }
+        val targets = (measurement as RearVuePacket.Targets).targets
+        val behind = targets.filter { it.distanceM >= 0.0 }.distinctBy { it.id }
+        val level = if (behind.isEmpty()) 0 else 1
+        val next = RadarPacket(level, behind.map { it.distanceM.toInt().coerceAtLeast(1) })
+        val riderSpeed = lastRadarRiderSpeed?.takeIf { now - it.second <= 5_000 }?.first ?: riderSpeedMps
+        val passed = targetTracker.updateBle(behind, now, level, riderSpeed)
+        packetsSinceRead.incrementAndGet()
+        _nearestSize.value = targetTracker.nearestSize().takeIf { behind.isNotEmpty() }
+        publish(next, passed)
+        _rearVueFrame.value = RearVueFrame(address, next, ++rearVueSequence)
+    }
+
+    private fun publish(next: RadarPacket, passed: Int) {
         if (passed > 0 && countingEnabled) {
             _passCount.value += passed
+            if (targetTracker.passedSizes.isNotEmpty()) {
+                _sizeCounts.value = _sizeCounts.value.toMutableMap().apply {
+                    for (size in targetTracker.passedSizes) put(size, getOrDefault(size, 0) + 1)
+                }
+            }
             Log.d(TAG, "Counted $passed, ride total ${_passCount.value}")
         }
-        _closingSpeedMps.value = targetTracker.nearestClosingSpeedMps()
+        _speed.value = Speed(targetTracker.nearestClosingSpeedMps(), targetTracker.nearestAbsoluteSpeedMps())
         _lastPass.value = targetTracker.lastPass
         packet = next
         trackedRangesM = targetTracker.trackedRangesM()
@@ -165,10 +316,14 @@ class RadarFeed(private val karoo: KarooSystemService) {
      */
     private fun forgetTargets(status: RadarStatus, fault: Boolean) {
         packet = null
+        _rearVueFrame.value = null
+        _rearVueBatteryPercent.value = null
         trackedRangesM = emptyList()
         targetTracker.clear()
         if (fault) trackerClears++
-        _closingSpeedMps.value = null
+        _speed.value = Speed(null)
+        lastRadarRiderSpeed = null
+        _nearestSize.value = null
         _lastPass.value = null
         _status.value = status
     }
@@ -198,6 +353,9 @@ class RadarFeed(private val karoo: KarooSystemService) {
             targetTracker.resetDiagnostics()
             trackerClears = 0
             _passCount.value = 0
+            _sizeCounts.value = emptyMap()
+            _speed.value = Speed(null)
+            _nearestSize.value = null
             _lastPass.value = null
         }
     }

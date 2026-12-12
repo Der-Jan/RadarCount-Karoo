@@ -113,21 +113,34 @@ class TargetTracker(
     private val crossingFirstRangeM: Int = 30
 ) {
 
-    private class Track(range: Int, nowMs: Long) {
-        var range = range
+    private data class Observation(
+        val range: Int,
+        val id: Int? = null,
+        val closingMps: Double? = null,
+        val size: VehicleSize = VehicleSize.UNKNOWN
+    ) {
+        fun roadSpeed(riderMps: Double): Double? = closingMps?.let { (it + riderMps).coerceAtLeast(0.0) }
+    }
+
+    private class Track(observation: Observation, nowMs: Long, threat: Int, riderMps: Double) {
+        val id = observation.id
+        var range = observation.range
         val firstRange = range
         var minRange = range
         var firstSeenMs = nowMs
         var lastSeenMs = nowMs
+        private var lastSampleMs = nowMs
         var samples = 1
         /** Pass decision already made (counted or rejected); the track is a ghost. */
         var resolved = false
         /** Closing speed captured when the car came inside the freeze range. */
         var frozenSpeedMps: Double? = null
         /** Closing speed estimate as of the last observation. */
-        var lastSpeedMps = 0.0
+        var lastSpeedMps = observation.closingMps ?: 0.0
+        var size = observation.size
+        var absoluteSpeedMps = observation.roadSpeed(riderMps)
         /** Highest radar threat level reported while this track was seen. */
-        var maxThreat = 0
+        var maxThreat = threat
         /** (timestampMs, rangeM) history for speed estimation */
         val history = ArrayDeque<Pair<Long, Int>>()
 
@@ -135,12 +148,17 @@ class TargetTracker(
             history.addLast(nowMs to range)
         }
 
-        fun observe(newRange: Int, nowMs: Long, threat: Int, freezeRangeM: Int, estimate: (ArrayDeque<Pair<Long, Int>>) -> Double) {
-            // Ignore duplicate packets delivered within a burst
-            if (nowMs - lastSeenMs >= MIN_SAMPLE_GAP_MS) {
+        fun observe(
+            observation: Observation, nowMs: Long, threat: Int, riderMps: Double, freezeRangeM: Int,
+            estimate: (ArrayDeque<Pair<Long, Int>>) -> Double
+        ) {
+            val newRange = observation.range
+            val previousSampleMs = if (id == null) lastSeenMs else lastSampleMs
+            if (nowMs - previousSampleMs >= MIN_SAMPLE_GAP_MS) {
                 samples++
+                lastSampleMs = nowMs
             }
-            if (frozenSpeedMps == null && newRange < freezeRangeM) {
+            if (id == null && frozenSpeedMps == null && newRange < freezeRangeM) {
                 val v = estimate(history)
                 if (v > 0.0) frozenSpeedMps = v
             }
@@ -149,7 +167,9 @@ class TargetTracker(
             lastSeenMs = nowMs
             history.addLast(nowMs to newRange)
             if (threat > maxThreat) maxThreat = threat
-            lastSpeedMps = frozenSpeedMps ?: estimate(history)
+            lastSpeedMps = observation.closingMps ?: frozenSpeedMps ?: estimate(history)
+            absoluteSpeedMps = observation.roadSpeed(riderMps)
+            if (observation.size != VehicleSize.UNKNOWN) size = observation.size
         }
 
         fun isPass(
@@ -268,7 +288,19 @@ class TargetTracker(
      * @property riderMps   the rider's speed on the deciding packet
      * @property cars       passes decided on that packet
      */
-    data class Pass(val seq: Int, val atMs: Long, val closingMps: Double?, val riderMps: Double, val cars: Int)
+    data class Pass(
+        val seq: Int,
+        val atMs: Long,
+        val closingMps: Double?,
+        val riderMps: Double,
+        val cars: Int,
+        val absoluteMps: Double? = null
+    )
+
+    internal fun nearestSize(): VehicleSize? = nearestTrack()?.size
+
+    internal var passedSizes: List<VehicleSize> = emptyList()
+        private set
 
     /**
      * The last pass, or null. Written by every pass decision (also while
@@ -290,18 +322,29 @@ class TargetTracker(
      * @param riderMps the rider's speed, recorded with a pass decided on this packet
      * @return number of targets that ended as passes on this packet
      */
-    fun update(rangesM: List<Int>, nowMs: Long, threat: Int = 0, riderMps: Double = 0.0): Int {
-        // --- match reported ranges to existing tracks (closest pair first) ---
-        val unmatchedRanges = rangesM.filter { it > 0 }.toMutableList()
+    fun update(rangesM: List<Int>, nowMs: Long, threat: Int = 0, riderMps: Double = 0.0): Int =
+        update(rangesM.filter { it > 0 }.map { Observation(it) }, nowMs, threat, riderMps, useRadarSpeed = false)
+
+    internal fun updateBle(targets: List<RearVueTarget>, nowMs: Long, threat: Int, riderMps: Double): Int {
+        val observations = targets.filter { it.distanceM >= 0.0 }.distinctBy { it.id }.map {
+            Observation(it.distanceM.toInt().coerceAtLeast(1), it.id, it.closingMps, it.size)
+        }
+        return update(observations, nowMs, threat, riderMps, useRadarSpeed = true)
+    }
+
+    private fun update(
+        observations: List<Observation>, nowMs: Long, threat: Int, riderMps: Double, useRadarSpeed: Boolean
+    ): Int {
+        val unmatched = observations.toMutableList()
         val matched = HashSet<Track>()
 
         // Live tracks are matched first; ghosts of counted cars only get the
         // ranges no live track could take. Otherwise a ghost sitting at 3 m
         // steals the final alongside reading of the car behind it, and that
         // car ends up looking as if it never came alongside.
-        for (ghostPhase in listOf(false, true)) while (unmatchedRanges.isNotEmpty()) {
+        for (ghostPhase in listOf(false, true)) while (unmatched.isNotEmpty()) {
             var bestTrack: Track? = null
-            var bestRange = -1
+            var bestObservation: Observation? = null
             var bestDelta = Double.MAX_VALUE
             for (t in tracks) {
                 if (t in matched || t.resolved != ghostPhase) continue
@@ -313,7 +356,9 @@ class TargetTracker(
                 // A ghost only re-attaches a range right next to where the
                 // car vanished; a new car farther out must start a new track.
                 val tol = if (t.resolved) MATCH_BASE_M else MATCH_BASE_M + MATCH_PER_SEC_M * dtSec
-                for (r in unmatchedRanges) {
+                for (observation in unmatched) {
+                    if (t.id != observation.id) continue
+                    val r = observation.range
                     // Prefer the interpretation where targets approach: a
                     // range increase is penalised so a new closer car is
                     // not mistaken for an old one jumping backwards.
@@ -323,33 +368,34 @@ class TargetTracker(
                     // is still the same vehicle if the gap is short (a long
                     // body flickering between bins); after a longer gap it is
                     // the next car in the queue.
-                    if (t.resolved) {
+                    if (t.resolved && t.id == null) {
                         val gapMs = nowMs - t.lastSeenMs
                         val maxBehind = if (gapMs <= GHOST_FLICKER_MS) GHOST_FLICKER_BEHIND_M else GHOST_BEHIND_M
                         if (r - t.range > maxBehind) continue
                     }
                     if (abs(r - t.range) <= tol && d < bestDelta) {
-                        bestDelta = d; bestTrack = t; bestRange = r
+                        bestDelta = d; bestTrack = t; bestObservation = observation
                     }
                 }
             }
-            if (bestTrack == null) break
-            if (bestTrack.resolved) trace?.invoke("REATTACH,${nowMs},${bestTrack.range},${bestRange},${nowMs - bestTrack.lastSeenMs}")
-            bestTrack.observe(bestRange, nowMs, threat, speedFreezeRangeM, ::estimateClosingSpeed)
-            matched.add(bestTrack)
-            unmatchedRanges.remove(bestRange)
+            val observation = bestObservation ?: break
+            val track = checkNotNull(bestTrack)
+            if (track.resolved) trace?.invoke("REATTACH,${nowMs},${track.range},${observation.range},${nowMs - track.lastSeenMs}")
+            track.observe(observation, nowMs, threat, riderMps, speedFreezeRangeM, ::estimateClosingSpeed)
+            matched.add(track)
+            unmatched.remove(observation)
         }
 
         // --- leftover ranges become new tracks ---
-        for (r in unmatchedRanges) {
-            tracks.add(Track(r, nowMs).also { it.maxThreat = threat })
+        for (observation in unmatched) {
+            tracks.add(Track(observation, nowMs, threat, riderMps))
         }
 
         // --- decide passes and expire tracks not seen recently ---
         var passed = 0
         // Speeds of the cars passed on this packet, captured now: a ghost
         // re-attach rewrites lastSpeedMps and the history is trimmed below.
-        val passSpeeds = ArrayList<Double?>()
+        val passes = ArrayList<Track>()
         val it = tracks.iterator()
         while (it.hasNext()) {
             val t = it.next()
@@ -372,8 +418,7 @@ class TargetTracker(
                     )
                     if (pass) {
                         passed++
-                        // 0.0 means the history never spanned minSpeedSpanMs: unknown, not a standstill.
-                        passSpeeds.add(t.frozenSpeedMps ?: t.lastSpeedMps.takeIf { v -> v > 0.0 })
+                        passes.add(t)
                     } else if (turnedAway) rejectedTurnedAway++
                     else if (crossingAfterTurn) rejectedCrossingAfterTurn++
                     else rejectedNotPass++
@@ -390,15 +435,19 @@ class TargetTracker(
             }
         }
 
+        passedSizes = if (useRadarSpeed) passes.map { it.size } else emptyList()
         if (passed > 0) {
-            lastPass = Pass(++passSeq, nowMs, passSpeeds.filterNotNull().maxOrNull(), riderMps, passed)
+            val fastest = passes.maxBy { it.lastSpeedMps }
+            val closingMps = if (useRadarSpeed) fastest.lastSpeedMps.coerceAtLeast(0.0)
+                else fastest.lastSpeedMps.takeIf { it > 0.0 }
+            lastPass = Pass(++passSeq, nowMs, closingMps, riderMps, passed, fastest.absoluteSpeedMps)
         }
         // A car with a measured speed is on the radar now. The passed car's own
         // track is resolved, so this is another car and its live speed wins.
         // Requiring ranges or a threat (the fields' own live condition) keeps
         // a vanished far track that is still waiting for its decision from
         // ending the pass early on a clear radar.
-        if (lastPass != null && (rangesM.any { r -> r > 0 } || threat > 0) && nearestClosingSpeedMps() != null) {
+        if (lastPass != null && (observations.isNotEmpty() || threat > 0) && nearestClosingSpeedMps() != null) {
             lastPass = null
         }
 
@@ -406,6 +455,8 @@ class TargetTracker(
     }
 
     private fun nearestTrack(): Track? = tracks.filter { !it.resolved }.minByOrNull { it.range }
+
+    internal fun nearestAbsoluteSpeedMps(): Double? = nearestTrack()?.absoluteSpeedMps
 
     /** Range of the nearest tracked target in metres, or 0 if none. */
     fun nearestRangeM(): Int = nearestTrack()?.range ?: 0
@@ -420,6 +471,7 @@ class TargetTracker(
      */
     fun nearestClosingSpeedMps(): Double? {
         val t = nearestTrack() ?: return null
+        if (t.id != null) return t.lastSpeedMps.coerceAtLeast(0.0)
         t.frozenSpeedMps?.let { return it }
         if (!hasSpeedEstimate(t.history)) return null
         return estimateClosingSpeed(t.history)

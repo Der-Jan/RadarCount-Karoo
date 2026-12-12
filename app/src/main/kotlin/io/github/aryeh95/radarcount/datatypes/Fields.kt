@@ -102,7 +102,9 @@ private fun derive(input: FieldDataType.RenderInput, mode: SpeedSetting = SpeedS
     val relative = input.closingSpeedMps?.let {
         RadarCountExtension.toUserSpeedUnits(it, input.useImperial)
     }
-    val absolute = relative?.plus(
+    val absolute = input.absoluteSpeedMps?.let {
+        RadarCountExtension.toUserSpeedUnits(it, input.useImperial)
+    } ?: relative?.plus(
         RadarCountExtension.toUserSpeedUnits(input.riderSpeedMps, input.useImperial)
     )
     val distance = traffic?.nearestM?.takeIf { it > 0 }?.let { Units.distanceLabel(it, input.useImperial) }

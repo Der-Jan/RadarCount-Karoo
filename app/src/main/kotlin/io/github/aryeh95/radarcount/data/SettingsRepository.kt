@@ -5,12 +5,14 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.preferencesDataStore
+import io.github.aryeh95.radarcount.engine.RearVueLightMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
@@ -43,6 +45,13 @@ class SettingsRepository private constructor(context: Context) {
      */
     suspend fun saveFieldSize(typeId: String, encoded: String) {
         store.edit { SettingsPreferences.writeFieldSize(it, typeId, encoded) }
+    }
+
+    internal suspend fun rearVueLightMode(address: String): RearVueLightMode? =
+        SettingsPreferences.readRearVueLightMode(store.data.first(), address)
+
+    internal suspend fun saveRearVueLightMode(address: String, mode: RearVueLightMode) {
+        store.edit { SettingsPreferences.writeRearVueLightMode(it, address, mode) }
     }
 
     /** Every setting back to its default; the field sizes, which are not settings, are kept. */

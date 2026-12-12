@@ -4,6 +4,7 @@
     displayName="@string/extension_name"
     icon="@drawable/ic_extension"
     configurable="true"
+    scansDevices="true"
     fitFile="true">
 
     <DataType

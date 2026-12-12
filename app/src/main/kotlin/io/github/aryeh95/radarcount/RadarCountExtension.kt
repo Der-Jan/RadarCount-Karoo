@@ -13,13 +13,22 @@ import io.github.aryeh95.radarcount.datatypes.VehiclesPerHourDataType
 import io.github.aryeh95.radarcount.engine.Clock
 import io.github.aryeh95.radarcount.engine.FitRecordWriter
 import io.github.aryeh95.radarcount.engine.RadarFeed
+import io.github.aryeh95.radarcount.engine.RearVueBattery
 import io.hammerhead.karooext.KarooSystemService
 import io.hammerhead.karooext.extension.KarooExtension
 import io.hammerhead.karooext.internal.Emitter
+import io.hammerhead.karooext.models.BatteryStatus
+import io.hammerhead.karooext.models.ConnectionStatus
+import io.hammerhead.karooext.models.DataPoint
 import io.hammerhead.karooext.models.DataType
 import io.hammerhead.karooext.models.DeveloperField
+import io.hammerhead.karooext.models.Device
+import io.hammerhead.karooext.models.DeviceEvent
 import io.hammerhead.karooext.models.FieldValue
 import io.hammerhead.karooext.models.FitEffect
+import io.hammerhead.karooext.models.OnBatteryStatus
+import io.hammerhead.karooext.models.OnConnectionStatus
+import io.hammerhead.karooext.models.OnDataPoint
 import io.hammerhead.karooext.models.OnLocationChanged
 import io.hammerhead.karooext.models.OnStreamState
 import io.hammerhead.karooext.models.RideState
@@ -40,6 +49,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -169,8 +180,8 @@ class RadarCountExtension : KarooExtension(EXTENSION_ID, BuildConfig.VERSION_NAM
         Log.i(TAG, "RadarCount ${BuildConfig.VERSION_NAME} starting")
 
         karoo = KarooSystemService(this)
-        radarFeed = RadarFeed(karoo)
         settingsRepository = SettingsRepository.of(this)
+        radarFeed = RadarFeed(karoo, this, mainScope, settingsRepository)
 
         imperialUnits = combine(profileImperial, settings) { profile, s ->
             when (s.units) {
@@ -181,7 +192,10 @@ class RadarCountExtension : KarooExtension(EXTENSION_ID, BuildConfig.VERSION_NAM
         }.stateIn(mainScope, SharingStarted.Eagerly, false)
 
         mainScope.launch {
-            settings.collect { radarFeed.setSensitivity(it.sensitivity.closeThresholdM) }
+            settings.collect {
+                radarFeed.setSensitivity(it.sensitivity.closeThresholdM)
+                radarFeed.selectRearVue(it.rearVueAddress)
+            }
         }
 
         current = this
@@ -213,6 +227,73 @@ class RadarCountExtension : KarooExtension(EXTENSION_ID, BuildConfig.VERSION_NAM
     private fun onKarooDisconnected() {
         Log.w(TAG, "Lost the Karoo connection")
         releaseKaroo()
+    }
+
+    override fun startScan(emitter: Emitter<Device>) {
+        val job = mainScope.launch(Dispatchers.IO) {
+            settings.map { it.rearVueAddress }.distinctUntilChanged().collect { address ->
+                if (address != null) {
+                    emitter.onNext(
+                        Device(extension, address, listOf(DataType.Source.RADAR), getString(R.string.rearvue_sensor_name))
+                    )
+                }
+            }
+        }
+        emitter.setCancellable { job.cancel() }
+    }
+
+    override fun connectDevice(uid: String, emitter: Emitter<DeviceEvent>) {
+        val job = mainScope.launch(Dispatchers.IO) {
+            acquireRadar()
+            try {
+                var previousStatus: ConnectionStatus? = null
+                var previousBattery: BatteryStatus? = null
+                var previousSequence: Long? = null
+                val rangeFields = listOf(
+                    DataType.Field.RADAR_TARGET_1_RANGE, DataType.Field.RADAR_TARGET_2_RANGE,
+                    DataType.Field.RADAR_TARGET_3_RANGE, DataType.Field.RADAR_TARGET_4_RANGE
+                )
+                val selected = settings.map { it.rearVueAddress }.distinctUntilChanged()
+                combine(selected, radarFeed.rearVueFrame, radarFeed.rearVueBatteryPercent) { address, frame, percent ->
+                    Triple(address, frame?.takeIf { it.address == uid }, percent)
+                }.collect { (address, frame, percent) ->
+                    val status = when {
+                        address != uid -> ConnectionStatus.SEARCHING
+                        frame != null -> ConnectionStatus.CONNECTED
+                        previousStatus == ConnectionStatus.CONNECTED ||
+                            previousStatus == ConnectionStatus.DISCONNECTED -> ConnectionStatus.DISCONNECTED
+                        else -> ConnectionStatus.SEARCHING
+                    }
+                    if (previousStatus != status) {
+                        emitter.onNext(OnConnectionStatus(status))
+                        previousStatus = status
+                    }
+                    if (status != ConnectionStatus.CONNECTED || frame == null) {
+                        previousBattery = null
+                        previousSequence = null
+                        return@collect
+                    }
+                    val battery = percent?.let(RearVueBattery::status)
+                    if (battery != null && battery != previousBattery) {
+                        emitter.onNext(OnBatteryStatus(battery))
+                        previousBattery = battery
+                    }
+                    if (frame.sequence != previousSequence) {
+                        previousSequence = frame.sequence
+                        val values = buildMap {
+                            put(DataType.Field.RADAR_THREAT_LEVEL, frame.packet.level.toDouble())
+                            frame.packet.rangesM.sorted().take(rangeFields.size).forEachIndexed { index, range ->
+                                put(rangeFields[index], range.toDouble())
+                            }
+                        }
+                        emitter.onNext(OnDataPoint(DataPoint(DataType.Source.RADAR, values, sourceId = uid)))
+                    }
+                }
+            } finally {
+                releaseRadar()
+            }
+        }
+        emitter.setCancellable { job.cancel() }
     }
 
     /** Lets go of everything held on the Karoo: sensor streams, the connection's consumers, and the ride timer. */
@@ -435,6 +516,7 @@ class RadarCountExtension : KarooExtension(EXTENSION_ID, BuildConfig.VERSION_NAM
             val ranges = packet?.rangesM?.sorted().orEmpty()
             val tracked = feed.trackedRangesM.sorted()
             val passTotal = feed.passCount.value
+            val speed = feed.speed.value
 
             val record = writer.next(FitRecordWriter.Sample(
                 connected = packet != null,
@@ -443,9 +525,10 @@ class RadarCountExtension : KarooExtension(EXTENSION_ID, BuildConfig.VERSION_NAM
                 passTotal = passTotal,
                 // The FIT field has no "unknown", and the Garmin app writes 0
                 // for a non-closing target, so an unknown speed writes 0 too.
-                closingMps = feed.closingSpeedMps.value ?: 0.0,
+                closingMps = speed.closingMps ?: 0.0,
                 riderMps = _riderSpeedMps.value,
-                imperial = imperialUnits.value
+                imperial = imperialUnits.value,
+                absoluteMps = speed.absoluteMps
             ))
 
             val values = ArrayList<FieldValue>(12)

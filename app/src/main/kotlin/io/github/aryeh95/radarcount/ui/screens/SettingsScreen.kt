@@ -1,5 +1,10 @@
 package io.github.aryeh95.radarcount.ui.screens
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.provider.Settings.ACTION_BLUETOOTH_SETTINGS
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -28,6 +33,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.DropdownMenuItem
@@ -50,6 +56,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -64,6 +71,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.aryeh95.radarcount.BuildConfig
@@ -87,6 +96,9 @@ import io.github.aryeh95.radarcount.datatypes.render.FieldColors
 import io.github.aryeh95.radarcount.datatypes.render.FieldViews
 import io.github.aryeh95.radarcount.datatypes.renderField
 import io.github.aryeh95.radarcount.engine.RadarStatus
+import io.github.aryeh95.radarcount.engine.RearVueBluetooth
+import io.github.aryeh95.radarcount.engine.RearVueLightMode
+import io.github.aryeh95.radarcount.engine.RearVueLightSlot
 import io.github.aryeh95.radarcount.ui.theme.BackButton
 import io.github.aryeh95.radarcount.ui.theme.CardInside
 import io.github.aryeh95.radarcount.ui.theme.CardWhite
@@ -95,6 +107,7 @@ import io.github.aryeh95.radarcount.ui.theme.Ink
 import io.github.aryeh95.radarcount.ui.theme.InkMuted
 import io.github.aryeh95.radarcount.ui.theme.KarooSlate
 import io.hammerhead.karooext.models.ViewConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -123,6 +136,8 @@ fun GeneralSettingsTab(repository: SettingsRepository) {
     fun save(s: Settings) = scope.launch { repository.update(s) }
 
     TabColumn {
+        RearVueSettings(settings) { save(it) }
+
         EnumDropdown(
             title = stringResource(R.string.settings_units),
             current = settings.units,
@@ -174,6 +189,179 @@ fun GeneralSettingsTab(repository: SettingsRepository) {
                 }
         )
     }
+}
+
+@Composable
+private fun RearVueSettings(settings: Settings, onChange: (Settings) -> Unit) {
+    val context = LocalContext.current
+    var refresh by remember { mutableIntStateOf(0) }
+    var pairingUnavailable by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val currentSettings by rememberUpdatedState(settings)
+    var pairing by remember { mutableStateOf(false) }
+    var pairingMessage by remember { mutableIntStateOf(0) }
+
+    fun pairRadar() {
+        pairing = true
+        pairingMessage = R.string.settings_rearvue_searching
+        scope.launch {
+            try {
+                val radar = RearVueBluetooth.findRadar(context)
+                if (radar == null) {
+                    pairingMessage = R.string.settings_rearvue_not_found
+                    return@launch
+                }
+                pairingMessage = R.string.settings_rearvue_pairing
+                if (RearVueBluetooth.bond(radar)) {
+                    onChange(currentSettings.copy(rearVueAddress = radar.address))
+                    pairingMessage = 0
+                } else {
+                    pairingMessage = R.string.settings_rearvue_pair_failed
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                pairingMessage = R.string.settings_rearvue_bluetooth_error
+            } finally {
+                pairing = false
+                refresh++
+            }
+        }
+    }
+
+    val requestPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        refresh++
+        if (RearVueBluetooth.missingPairingPermissions(context).isEmpty()) pairRadar()
+        else pairingMessage = R.string.settings_rearvue_permission_needed
+    }
+    val openBluetooth = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { refresh++ }
+    val paired = remember(context, refresh) { RearVueBluetooth.pairedRadars(context).map { it.address } }
+
+    Text(stringResource(R.string.settings_radar_source), style = MaterialTheme.typography.titleSmall)
+    Text(
+        if (settings.rearVueAddress == null) stringResource(R.string.settings_karoo_radar)
+        else stringResource(R.string.settings_rearvue_device, settings.rearVueAddress)
+    )
+    if (settings.rearVueAddress != null) {
+        TextButton(onClick = { onChange(settings.copy(rearVueAddress = null)) }) {
+            Text(stringResource(R.string.settings_use_karoo_radar))
+        }
+        ToggleRow(stringResource(R.string.settings_classify_sizes), settings.showVehicleSizes) {
+            onChange(settings.copy(showVehicleSizes = it))
+        }
+        if (settings.showVehicleSizes) Hint(stringResource(R.string.settings_classify_sizes_hint))
+    }
+
+    if (!pairing && RearVueBluetooth.hasPermission(context)) {
+        for (address in paired.filter { it != settings.rearVueAddress }) {
+            TextButton(onClick = { onChange(settings.copy(rearVueAddress = address)) }) {
+                Text(stringResource(R.string.settings_use_rearvue, address))
+            }
+        }
+    }
+    if (settings.rearVueAddress == null || settings.rearVueAddress !in paired) {
+        Hint(stringResource(R.string.settings_pair_rearvue_hint))
+        TextButton(enabled = !pairing, onClick = {
+            val missing = RearVueBluetooth.missingPairingPermissions(context)
+            if (missing.isEmpty()) pairRadar() else requestPermissions.launch(missing)
+        }) { Text(stringResource(R.string.settings_pair_rearvue)) }
+        TextButton(enabled = !pairing, onClick = {
+            try {
+                openBluetooth.launch(Intent(ACTION_BLUETOOTH_SETTINGS))
+            } catch (_: ActivityNotFoundException) {
+                pairingUnavailable = true
+            }
+        }) { Text(stringResource(R.string.settings_bluetooth)) }
+        if (pairingUnavailable) Hint(stringResource(R.string.settings_bluetooth_unavailable))
+    }
+    if (pairingMessage != 0) Hint(stringResource(pairingMessage))
+}
+
+@Composable
+fun RearVueLightTab(extension: RadarCountExtension?, rearVueSelected: Boolean) {
+    TabColumn {
+        if (rearVueSelected) RearVueLightSettings(extension)
+        else Hint(stringResource(R.string.rearvue_light_select_radar))
+    }
+}
+
+@Composable
+private fun RearVueLightSettings(extension: RadarCountExtension?) {
+    val feed = extension?.radarFeed
+    val control = feed?.rearVueLightControl?.collectAsState()?.value
+    val status = feed?.status?.collectAsState()?.value
+    if (control == null || status !is RadarStatus.Live) {
+        Hint(stringResource(R.string.rearvue_light_waiting))
+        return
+    }
+
+    val scope = rememberCoroutineScope()
+    val currentMode by control.currentMode.collectAsState()
+    var modes by remember(control) { mutableStateOf(emptyList<RearVueLightSlot>()) }
+    var busy by remember(control) { mutableStateOf(true) }
+    var retry by remember(control) { mutableIntStateOf(0) }
+    var error by remember(control) { mutableStateOf<String?>(null) }
+
+    suspend fun runCommand(block: suspend () -> Unit) {
+        busy = true
+        error = null
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: e.javaClass.simpleName
+        } finally {
+            busy = false
+        }
+    }
+
+    LaunchedEffect(control, retry) {
+        runCommand {
+            modes = control.availableModes()
+            control.observeMode()
+        }
+    }
+
+    for (slot in modes) {
+        val active = slot.mode == currentMode
+        TextButton(
+            modifier = Modifier.fillMaxWidth().semantics { selected = active },
+            enabled = !busy,
+            onClick = {
+                busy = true
+                scope.launch { runCommand { control.setMode(slot) } }
+            }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(stringResource(slot.mode.label()))
+                if (active) Icon(Icons.Default.Check, contentDescription = null)
+            }
+        }
+    }
+    if (busy) Hint(stringResource(R.string.rearvue_light_working))
+    error?.let { Hint(stringResource(R.string.rearvue_light_error, it)) }
+    if (modes.isEmpty() && !busy) {
+        TextButton(onClick = { retry++ }) {
+            Text(stringResource(R.string.rearvue_light_retry))
+        }
+    }
+    if (modes.isNotEmpty() && currentMode == null && !busy && error == null) {
+        Hint(stringResource(R.string.rearvue_light_mode_unknown))
+    }
+}
+
+private fun RearVueLightMode.label(): Int = when (this) {
+    RearVueLightMode.SOLID -> R.string.rearvue_light_solid
+    RearVueLightMode.PELOTON -> R.string.rearvue_light_peloton
+    RearVueLightMode.DAY_FLASH -> R.string.rearvue_light_day_flash
+    RearVueLightMode.NIGHT_FLASH -> R.string.rearvue_light_night_flash
+    RearVueLightMode.OFF -> R.string.rearvue_light_off
+    RearVueLightMode.CUSTOM -> R.string.rearvue_light_custom
 }
 
 /**

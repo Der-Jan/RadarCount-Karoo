@@ -49,7 +49,8 @@ class FitRecordWriter(
         val passTotal: Int,
         val closingMps: Double,
         val riderMps: Double,
-        val imperial: Boolean
+        val imperial: Boolean,
+        val absoluteMps: Double? = null
     ) {
         val tracked: Boolean get() = vehicleCount > 0
     }
@@ -109,8 +110,13 @@ class FitRecordWriter(
             markerLeft = 2
         }
 
-        val passingSpeed = if (s.tracked) toUserSpeedUnits(s.closingMps, s.imperial) else 0
-        val passingSpeedAbs = if (passingSpeed > 0) passingSpeed + toUserSpeedUnits(s.riderMps, s.imperial) else 0
+        val passingSpeed = if (s.tracked) toUserSpeedUnits(s.closingMps, s.imperial).coerceAtMost(maxSpeed.toInt()) else 0
+        val passingSpeedAbs = when {
+            !s.tracked -> 0
+            s.absoluteMps != null -> toUserSpeedUnits(s.absoluteMps, s.imperial).coerceAtMost(maxSpeed.toInt())
+            passingSpeed > 0 -> passingSpeed + toUserSpeedUnits(s.riderMps, s.imperial)
+            else -> 0
+        }
 
         var live = false
         val record = when {

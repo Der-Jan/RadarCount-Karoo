@@ -27,8 +27,8 @@ import io.github.aryeh95.radarcount.data.SettingsRepository
 
 /**
  * The app's one screen: a tab row in the style other Karoo extensions use,
- * with the live status, the app-wide settings, a card per data field, and
- * a Developer tab once it has been unlocked. The floating back pill closes
+ * with live status, app settings, data fields, the rear light and optional
+ * developer controls. The floating back pill closes
  * the app.
  */
 @Composable
@@ -39,14 +39,14 @@ fun MainScreen(repository: SettingsRepository, extension: RadarCountExtension?, 
         add(stringResource(R.string.tab_status))
         add(stringResource(R.string.tab_settings))
         add(stringResource(R.string.tab_radar_field))
+        add(stringResource(R.string.tab_light))
         if (settings.developerMode) add(stringResource(R.string.tab_developer))
     }
     if (tab >= titles.size) tab = 0
 
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
-            // Fixed row: every tab visible. Four titles share 256 dp on a
-            // Karoo 3, so the default 16 dp tab padding is replaced by 4 dp.
+            // Short labels and compact padding keep the tabs visible on the Karoo.
             TabRow(selectedTabIndex = tab, modifier = Modifier.fillMaxWidth()) {
                 titles.forEachIndexed { i, title ->
                     Tab(selected = tab == i, onClick = { tab = i }) {
@@ -61,10 +61,16 @@ fun MainScreen(repository: SettingsRepository, extension: RadarCountExtension?, 
                 }
             }
             when (tab) {
-                0 -> StatusTab(extension, onResetCount = { extension?.radarFeed?.resetPassCounts() })
+                0 -> StatusTab(
+                    extension,
+                    rearVueSelected = settings.rearVueAddress != null,
+                    showVehicleSizes = settings.rearVueAddress != null && settings.showVehicleSizes,
+                    onResetCount = { extension?.radarFeed?.resetPassCounts() }
+                )
                 1 -> GeneralSettingsTab(repository)
                 2 -> FieldsTab(repository, extension)
-                3 -> DeveloperTab(repository, extension)
+                3 -> RearVueLightTab(extension, rearVueSelected = settings.rearVueAddress != null)
+                4 -> DeveloperTab(repository, extension)
             }
         }
         BackPill(onClose, Modifier.align(Alignment.BottomStart))

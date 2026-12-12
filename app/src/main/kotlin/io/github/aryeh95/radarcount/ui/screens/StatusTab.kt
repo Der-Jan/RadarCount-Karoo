@@ -27,6 +27,7 @@ import io.github.aryeh95.radarcount.R
 import io.github.aryeh95.radarcount.RadarCountExtension
 import io.github.aryeh95.radarcount.engine.RadarStatus
 import io.github.aryeh95.radarcount.engine.Units
+import io.github.aryeh95.radarcount.engine.VehicleSize
 import io.github.aryeh95.radarcount.ui.theme.ApproachAmber
 import io.github.aryeh95.radarcount.ui.theme.CardWhite
 import io.github.aryeh95.radarcount.ui.theme.ClearGreen
@@ -41,11 +42,18 @@ import io.github.aryeh95.radarcount.ui.theme.KarooSlate
  * approach speed, read from the running extension (all blank without one).
  */
 @Composable
-fun StatusTab(extension: RadarCountExtension?, onResetCount: () -> Unit) {
+fun StatusTab(
+    extension: RadarCountExtension?,
+    rearVueSelected: Boolean,
+    showVehicleSizes: Boolean,
+    onResetCount: () -> Unit
+) {
     val feed = extension?.radarFeed
     val status = feed?.status?.collectAsState()?.value ?: RadarStatus.Off
+    val linkDetail = feed?.rearVueLinkDetail?.collectAsState()?.value
+    val batteryPercent = feed?.rearVueBatteryPercent?.collectAsState()?.value
     val passed = feed?.passCount?.collectAsState()?.value ?: 0
-    val closingMps = feed?.closingSpeedMps?.collectAsState()?.value
+    val speed = feed?.speed?.collectAsState()?.value
     val riderMps = extension?.riderSpeedMps?.collectAsState()?.value ?: 0.0
     val imperial = extension?.imperialUnits?.collectAsState()?.value ?: false
 
@@ -58,12 +66,52 @@ fun StatusTab(extension: RadarCountExtension?, onResetCount: () -> Unit) {
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         StatusLine(status, imperial)
+        val connectionText = if (status is RadarStatus.Live && rearVueSelected) {
+            stringResource(R.string.status_rearvue_connected)
+        } else {
+            linkDetail
+        }
+        if (connectionText != null) {
+            Text(
+                text = connectionText,
+                style = MaterialTheme.typography.bodySmall,
+                color = InkMuted,
+                textAlign = TextAlign.Center
+            )
+        }
+        if (rearVueSelected && status is RadarStatus.Live && batteryPercent != null) {
+            Text(
+                text = stringResource(R.string.status_rearvue_battery, batteryPercent),
+                style = MaterialTheme.typography.bodySmall,
+                color = InkMuted
+            )
+        }
         Spacer(modifier = Modifier.height(20.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
             Stat(stringResource(R.string.status_passed), passed.toString())
-            ApproachStat(closingMps.takeIf { status.traffic != null }, riderMps, imperial)
+            ApproachStat(
+                speed?.closingMps.takeIf { status.traffic != null },
+                speed?.absoluteMps.takeIf { status.traffic != null },
+                riderMps,
+                imperial
+            )
         }
         Spacer(modifier = Modifier.height(12.dp))
+        if (showVehicleSizes) {
+            val nearest = feed?.nearestSize?.collectAsState()?.value
+            val counts = feed?.sizeCounts?.collectAsState()?.value.orEmpty()
+            if (nearest != null && status.traffic != null) {
+                Text(stringResource(R.string.status_nearest_size, stringResource(nearest.label())))
+            }
+            Column(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                for (size in VehicleSize.entries) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(stringResource(size.label()), style = MaterialTheme.typography.bodySmall)
+                        Text((counts[size] ?: 0).toString(), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
         TextButton(onClick = onResetCount) {
             Text(stringResource(R.string.status_reset_count), color = KarooSlate)
         }
@@ -103,10 +151,11 @@ private fun threatColor(level: Int) = when (level) {
 
 /** The car behind's closing speed, its road speed under it; dashes while no car is tracked or measured. */
 @Composable
-private fun ApproachStat(closingMps: Double?, riderMps: Double, imperial: Boolean) {
+private fun ApproachStat(closingMps: Double?, absoluteMps: Double?, riderMps: Double, imperial: Boolean) {
     val unit = Units.speedUnitLabel(imperial)
     val closing = closingMps?.let { RadarCountExtension.toUserSpeedUnits(it, imperial) }
-    val road = closing?.plus(RadarCountExtension.toUserSpeedUnits(riderMps, imperial))
+    val road = absoluteMps?.let { RadarCountExtension.toUserSpeedUnits(it, imperial) }
+        ?: closing?.plus(RadarCountExtension.toUserSpeedUnits(riderMps, imperial))
     Stat(
         label = stringResource(R.string.status_approach, unit),
         value = closing?.toString() ?: "--",
@@ -121,4 +170,11 @@ private fun Stat(label: String, value: String, footer: String = "") {
         Text(text = value, fontSize = 48.sp, fontWeight = FontWeight.Bold, color = Ink)
         Text(text = footer, style = MaterialTheme.typography.labelMedium, color = InkMuted)
     }
+}
+
+private fun VehicleSize.label(): Int = when (this) {
+    VehicleSize.BICYCLE_SIZED -> R.string.vehicle_size_bicycle
+    VehicleSize.CAR_SIZED -> R.string.vehicle_size_car
+    VehicleSize.TRUCK_BUS_SIZED -> R.string.vehicle_size_truck_bus
+    VehicleSize.UNKNOWN -> R.string.vehicle_size_unknown
 }

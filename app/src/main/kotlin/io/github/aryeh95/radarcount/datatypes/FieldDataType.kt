@@ -8,6 +8,7 @@ import io.github.aryeh95.radarcount.data.Settings
 import io.github.aryeh95.radarcount.datatypes.render.FieldColors
 import io.github.aryeh95.radarcount.datatypes.render.FieldFrame
 import io.github.aryeh95.radarcount.engine.Clock
+import io.github.aryeh95.radarcount.engine.RadarFeed
 import io.github.aryeh95.radarcount.engine.RadarStatus
 import io.github.aryeh95.radarcount.engine.TargetTracker
 import io.hammerhead.karooext.extension.DataTypeImpl
@@ -103,7 +104,8 @@ abstract class FieldDataType(
         val settings: Settings,
         val rideTimeMs: Long,
         /** The last pass and its speed, for the fields that hold it after a pass (see [PassHold]). */
-        val lastPass: TargetTracker.Pass? = null
+        val lastPass: TargetTracker.Pass? = null,
+        val absoluteSpeedMps: Double? = null
     ) {
         val connected: Boolean
             get() = state is RadarStatus.Live
@@ -144,17 +146,19 @@ abstract class FieldDataType(
         return combine(
             feed.status,
             feed.passCount,
-            feed.closingSpeedMps,
+            feed.speed,
             service.riderSpeedMps,
             service.imperialUnits,
             service.settings,
             service.rideTimeMs,
             feed.lastPass
         ) { values ->
+            val speed = values[2] as RadarFeed.Speed
             RenderInput(
                 state = values[0] as RadarStatus,
                 passCount = values[1] as Int,
-                closingSpeedMps = values[2] as Double?,
+                closingSpeedMps = speed.closingMps,
+                absoluteSpeedMps = speed.absoluteMps,
                 riderSpeedMps = values[3] as Double,
                 useImperial = values[4] as Boolean,
                 settings = values[5] as Settings,

@@ -57,6 +57,43 @@ itself, and updates keep your settings and field placements.
 RadarCount is on its way into Hammerhead's Extension Library, which will make
 step 2 a tap on the Karoo.
 
+### RearVue 820 over Bluetooth LE
+
+1. Put the RearVue 820 in pairing mode. In RadarCount on the Karoo, open
+   **Setup → Radar source → Pair RearVue 820**. Allow Bluetooth access and
+   confirm the Android pairing prompt if it appears.
+2. RadarCount selects the radar after pairing. For an existing Bluetooth
+   bond, select **Use RearVue 820**. Open **Status** to check the connection.
+3. To use the BLE connection as a Karoo radar sensor, open **Sensors → Add
+   Sensor → Extensions** on the Karoo and select **RearVue 820 (BLE)**.
+   RadarCount shares its Bluetooth stream with the sensor entry. Disable the
+   ANT+ sensor entry if you want to test the normal Karoo sidebar and tones
+   over BLE alone. Karoo OS behavior with this extension sensor still needs
+   to be verified on a device.
+4. Turn on **Show vehicle sizes** to see the nearest vehicle's estimated size
+   and the ride's pass counts by size on **Status**.
+
+**Status** shows the RearVue's battery percentage while connected. The
+Karoo BLE sensor receives a low-battery status at 30% or below and a critical
+status at 10% or below.
+
+When the RearVue is connected, **Light** automatically lists the modes in the
+light's current button sequence and marks the active mode once the radar
+reports it. Tap a mode to select it over the radar's Bluetooth connection.
+RadarCount remembers the mode selected in the app for each RearVue and reapplies
+it when that radar reconnects if the mode is still in its button sequence.
+
+The speed fields and FIT recording use the closing speed reported by the radar.
+RadarCount adds the rider speed reported by the 820 to calculate road speed.
+It uses Karoo rider speed until the 820 sends a rider-speed reading and when
+that reading is stale. The size estimate uses the 820's length and width
+templates. Bicycle-sized targets can include motorcycles, and a target
+without dimensions is listed as unknown. The total includes every counted
+pass. Choose **Use Karoo radar** to return to the Karoo feed.
+
+The BLE integration is based on the published wire format and handshake.
+[RearVue BLE protocol notes](https://github.com/partymola/bike-radar-docs/blob/main/PROTOCOL.md)
+
 ## Data fields
 
 Add any of these to a ride page from the Karoo's field picker, under
@@ -83,8 +120,8 @@ can no longer see it. The Vehicle Speed and Radar fields can keep the speed
 of the car that just passed on screen for 3, 5 or 10 seconds, in grey and
 marked `PASSED` so it is never mistaken for a live reading. The next car's
 measured speed replaces it at once. Like every speed here, it is a ballpark
-figure: the Karoo doesn't share the radar's own speed reading, so RadarCount
-estimates it from how fast the distance shrinks.
+figure. With Karoo radar, RadarCount estimates closing speed from the change
+in distance. A direct RearVue 820 BLE connection supplies the closing speed.
 
 ## Settings
 

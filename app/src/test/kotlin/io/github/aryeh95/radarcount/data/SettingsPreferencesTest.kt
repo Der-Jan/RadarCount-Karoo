@@ -3,6 +3,7 @@ package io.github.aryeh95.radarcount.data
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.google.common.truth.Truth.assertThat
+import io.github.aryeh95.radarcount.engine.RearVueLightMode
 import io.hammerhead.karooext.models.ViewConfig
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
@@ -19,6 +20,35 @@ class SettingsPreferencesTest {
         assertThat(s.comboPassHold).isEqualTo(PassHoldSetting.OFF)
         assertThat(listOf(s.countHeader, s.speedHeader, s.distanceHeader, s.rateHeader)).containsExactly(true, true, true, true)
         assertThat(s.fieldSizes).isEmpty()
+    }
+
+    @Test
+    fun rearVueSelectionAndSizeDisplayRoundTrip() {
+        val prefs = mutablePreferencesOf()
+        val settings = Settings(rearVueAddress = "AA:BB:CC:DD:EE:FF", showVehicleSizes = true)
+        SettingsPreferences.write(prefs, settings)
+        assertThat(SettingsPreferences.read(prefs)).isEqualTo(settings)
+        SettingsPreferences.write(prefs, settings.copy(rearVueAddress = null))
+        assertThat(SettingsPreferences.read(prefs).rearVueAddress).isNull()
+        SettingsPreferences.clearChoices(prefs)
+        assertThat(SettingsPreferences.read(prefs)).isEqualTo(Settings())
+    }
+
+    @Test
+    fun rearVueLightChoiceIsStoredPerDeviceAndSurvivesOtherSettingsChanges() {
+        val prefs = mutablePreferencesOf()
+        val first = "AA:BB:CC:DD:EE:FF"
+        val second = "11:22:33:44:55:66"
+        assertThat(SettingsPreferences.readRearVueLightMode(prefs, first)).isNull()
+        SettingsPreferences.writeRearVueLightMode(prefs, first.lowercase(), RearVueLightMode.SOLID)
+        SettingsPreferences.writeRearVueLightMode(prefs, second, RearVueLightMode.OFF)
+        SettingsPreferences.write(prefs, Settings(rearVueAddress = second))
+        SettingsPreferences.writeRearVueLightMode(prefs, first, RearVueLightMode.NIGHT_FLASH)
+        assertThat(SettingsPreferences.readRearVueLightMode(prefs, first)).isEqualTo(RearVueLightMode.NIGHT_FLASH)
+        assertThat(SettingsPreferences.readRearVueLightMode(prefs, second)).isEqualTo(RearVueLightMode.OFF)
+        SettingsPreferences.clearChoices(prefs)
+        assertThat(SettingsPreferences.readRearVueLightMode(prefs, first)).isNull()
+        assertThat(SettingsPreferences.readRearVueLightMode(prefs, second)).isNull()
     }
 
     @Test

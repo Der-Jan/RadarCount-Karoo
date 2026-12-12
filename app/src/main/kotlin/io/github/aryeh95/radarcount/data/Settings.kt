@@ -78,5 +78,8 @@ data class Settings(
      * [FieldSizes] encodes it, so the settings previews are right after a
      * restart. Written only by SettingsRepository.saveFieldSize.
      */
-    val fieldSizes: Map<String, String> = emptyMap()
+    val fieldSizes: Map<String, String> = emptyMap(),
+    /** Bluetooth address of the selected RearVue 820, or null for Karoo radar. */
+    val rearVueAddress: String? = null,
+    val showVehicleSizes: Boolean = false
 )

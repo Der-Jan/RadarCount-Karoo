@@ -29,6 +29,8 @@ object PassHold {
      */
     fun shownSpeed(pass: TargetTracker.Pass, imperial: Boolean, absolute: Boolean): Int {
         val relative = FitRecordWriter.toUserSpeedUnits(pass.closingMps ?: 0.0, imperial)
-        return if (absolute) relative + FitRecordWriter.toUserSpeedUnits(pass.riderMps, imperial) else relative
+        if (!absolute) return relative
+        return pass.absoluteMps?.let { FitRecordWriter.toUserSpeedUnits(it, imperial) }
+            ?: (relative + FitRecordWriter.toUserSpeedUnits(pass.riderMps, imperial))
     }
 }
